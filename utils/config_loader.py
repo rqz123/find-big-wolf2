@@ -67,7 +67,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "clip_max_width": 640,
     },
     "logging": {
-        "level": "DEBUG",
+        "level": "INFO",
     },
 }
 

@@ -139,7 +139,7 @@ Bot 只执行 `telegram_credentials.yaml` 中 `chat_id` 对应私人聊天发出
 | `telegram.clip_duration_sec` | `5` | 动态画面时长，限制为 1–10 秒 |
 | `telegram.clip_fps` | `2` | 动态画面帧率，限制为 0.5–5 FPS |
 | `telegram.clip_max_width` | `640` | 动态画面最大宽度，降低上传体积 |
-| `logging.level` | `DEBUG` | Python 日志级别 |
+| `logging.level` | `INFO` | Python 日志级别 |
 
 修改摄像头后，程序会把新的 `device_index` 保存到 `config.yaml`，因此 Git 工作区可能显示该文件发生变化。时间、检测阈值和 Telegram 网络参数在下次启动时生效。
 
@@ -180,7 +180,8 @@ Bot 只执行 `telegram_credentials.yaml` 中 `chat_id` 对应私人聊天发出
 
 - 没有托盘图标：查看任务栏隐藏图标区域，并检查 `logs/smartcam.log`。
 - 找不到摄像头：关闭占用摄像头的软件，确认 Windows 摄像头权限后重启。
-- `/photo` 或 `/clip` 返回纯黑：程序会丢弃预热黑帧，并在连续黑帧时自动重新打开当前摄像头；查看日志是否出现 `reopening it`。若仍失败，再用托盘预览确认镜头隐私设置。
+- 黑画面不会触发监控摄像头重开：关灯后继续按采样间隔检测，保留暗画面基准以检测开灯。连续读取失败才会恢复摄像头，监控恢复重试至少间隔 30 秒。按需拍照先预热，若始终为黑画面则返回暗室画面；可用托盘预览检查镜头遮挡和隐私设置。
+- 正常监控保持摄像头打开，`poll_interval_sec` 是读取间隔，不是开关摄像头的间隔。时段外、手动暂停或主人暂停会停止检测，此时无法检测开灯。
 - Telegram 没有收到图片：先向机器人发送 `/start`，再运行测试通知。
 - 日志出现 `Unauthorized`：在 BotFather 重新生成 Token 并更新凭据文件。
 - 日志出现 `chat not found`：清空 `chat_id`，重新发送 `/start` 后再测试。

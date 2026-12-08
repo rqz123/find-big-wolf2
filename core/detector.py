@@ -124,7 +124,7 @@ class MotionDetector:
         self._recent_frames = deque(maxlen=evidence_capacity)
         self._recent_frames_lock = threading.Lock()
         self._last_evidence_frame_at = 0.0
-        self._invalid_monitor_frames = 0
+        self._failed_monitor_reads = 0
 
         self._mode: str = "A"
         self._suspended: bool = False
@@ -367,7 +367,7 @@ class MotionDetector:
         if frame is not None:
             return frame
 
-        log.warning("Camera returned only black/invalid frames; reopening it")
+        log.warning("Camera returned no valid frames; reopening it")
         if not self._camera.reopen():
             return None
         self._prev_gray = None
@@ -375,13 +375,17 @@ class MotionDetector:
 
     def _read_warmup_sequence(self, count: int) -> Optional[np.ndarray]:
         latest: Optional[np.ndarray] = None
+        dark: Optional[np.ndarray] = None
         for index in range(count):
             frame = self._camera.read_frame()
             if self.is_frame_usable(frame):
                 latest = frame.copy()
+            elif frame is not None and frame.size:
+                dark = frame.copy()
             if index < count - 1:
                 time.sleep(_COMMAND_WARMUP_DELAY)
-        return latest
+        # Darkness alone cannot distinguish a failed camera from lights off.
+        return latest if latest is not None else dark
 
     def set_preview_callback(
         self, cb: Optional[Callable[[np.ndarray], None]]
@@ -487,23 +491,21 @@ class MotionDetector:
                 self._prev_gray = None
 
             frame = self._camera.read_frame()
-            if frame is None:
-                time.sleep(1)
+            if frame is None or frame.size == 0:
+                self._failed_monitor_reads += 1
+                if self._failed_monitor_reads >= 5:
+                    # Bound recovery attempts even if the device opens but
+                    # continues failing reads. Waiting is interruptible.
+                    self._interruptible_sleep(30.0)
+                    if self._stop_event.is_set():
+                        break
+                    self._camera.close()
+                    self._failed_monitor_reads = 0
+                else:
+                    self._interruptible_sleep(1.0)
                 continue
-            if not self.is_frame_usable(frame):
-                self._invalid_monitor_frames += 1
-                log.warning(
-                    "Ignoring black/invalid monitoring frame (consecutive=%s)",
-                    self._invalid_monitor_frames,
-                )
-                if self._invalid_monitor_frames >= _COMMAND_WARMUP_FRAMES:
-                    log.warning("Monitoring camera stayed black; reopening it")
-                    if self._camera.reopen():
-                        self._prev_gray = None
-                    self._invalid_monitor_frames = 0
-                self._interruptible_sleep(_COMMAND_WARMUP_DELAY)
-                continue
-            self._invalid_monitor_frames = 0
+            self._failed_monitor_reads = 0
+            # Keep dark frames as the baseline so lights turning on are detected.
 
             self._record_recent_frame(frame)
 
@@ -735,8 +737,6 @@ class MotionDetector:
 
         current_debounce = self._backoff_intervals[state["backoff_index"]]
         if elapsed < current_debounce:
-            remaining = current_debounce - elapsed
-            log.debug(f"Alert debounced — next in {remaining:.0f}s (interval={current_debounce}s)")
             return
 
         state["last_time"] = now

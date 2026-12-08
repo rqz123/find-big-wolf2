@@ -9,14 +9,14 @@ from logging.handlers import TimedRotatingFileHandler
 _initialized = False
 
 
-def setup_logger(level_str: str = "DEBUG", log_dir: str = "logs") -> logging.Logger:
+def setup_logger(level_str: str = "INFO", log_dir: str = "logs") -> logging.Logger:
     """Initialize the root 'smartcam' logger (idempotent)."""
     global _initialized
     if _initialized:
         return logging.getLogger("smartcam")
 
     os.makedirs(log_dir, exist_ok=True)
-    level = getattr(logging, level_str.upper(), logging.DEBUG)
+    level = getattr(logging, level_str.upper(), logging.INFO)
 
     fmt = logging.Formatter(
         fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",

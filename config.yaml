@@ -59,7 +59,7 @@ detection:
   pre_event_buffer_sec: 3
   quiet_reset_sec: 1800
 logging:
-  level: DEBUG
+  level: INFO
 schedule:
   end: '18:00'
   start: 09:00

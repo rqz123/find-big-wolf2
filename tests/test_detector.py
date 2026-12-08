@@ -115,13 +115,13 @@ class MotionDetectorAlertTests(unittest.TestCase):
         camera.reopen.assert_not_called()
 
     @patch("core.detector.time.sleep")
-    def test_command_capture_reopens_camera_after_only_black_frames(
+    def test_command_capture_reopens_camera_after_failed_reads(
         self, _sleep: Mock
     ) -> None:
         black = np.zeros((8, 8, 3), dtype=np.uint8)
         good = np.full((8, 8, 3), 90, dtype=np.uint8)
         camera = Mock()
-        camera.read_frame.side_effect = [black] * 4 + [black, good] + [good] * 6
+        camera.read_frame.side_effect = [None] * 4 + [black, good] + [good] * 6
         camera.reopen.return_value = True
         self.detector._camera = camera
 
@@ -130,6 +130,67 @@ class MotionDetectorAlertTests(unittest.TestCase):
         self.assertIsNotNone(frame)
         self.assertEqual(float(frame.mean()), 90.0)
         camera.reopen.assert_called_once()
+
+    @patch("core.detector.time.sleep")
+    def test_command_capture_accepts_dark_room_without_reopening(self, _sleep):
+        camera = Mock(is_open=True)
+        camera.read_frame.return_value = self.frame
+        self.detector._camera = camera
+        np.testing.assert_array_equal(self.detector.capture_frame(), self.frame)
+        camera.reopen.assert_not_called()
+
+    def test_monitor_dark_night_then_lights_on(self):
+        for regions in ([], [(0.0, 0.0, 1.0, 1.0)]):
+            with self.subTest(regions=regions):
+                detector = self.detector
+                detector._stop_event.clear()
+                detector._prev_gray = None
+                detector._room_lit = None
+                detector._lighting_state_regions = regions
+                detector._mode = "A"
+                camera = Mock(is_open=True)
+                camera.read_frame.side_effect = (
+                    [np.full((80, 80, 3), 255, np.uint8)]
+                    + [np.zeros((80, 80, 3), np.uint8)] * 100
+                    + [np.full((80, 80, 3), 255, np.uint8)]
+                )
+                detector._camera = camera
+                detector._maybe_cleanup_evidence = Mock()
+                detector._trigger_alert = Mock()
+                waits = []
+
+                def wait(seconds):
+                    waits.append(seconds)
+                    if len(waits) == 102:
+                        detector._stop_event.set()
+
+                detector._interruptible_sleep = wait
+                with patch("core.detector.log") as logger:
+                    detector._loop()
+                camera.open.assert_not_called()
+                camera.reopen.assert_not_called()
+                camera.close.assert_not_called()
+                logger.warning.assert_not_called()
+                self.assertEqual(waits[:101], [detector._poll_interval] * 101)
+                detector._trigger_alert.assert_called_once()
+                self.assertEqual(detector._trigger_alert.call_args.args[1], "lighting")
+
+    def test_monitor_failed_reads_wait_before_recovery(self):
+        camera = Mock(is_open=True)
+        camera.read_frame.return_value = None
+        self.detector._camera = camera
+        self.detector._maybe_cleanup_evidence = Mock()
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            if len(waits) == 10:
+                self.detector._stop_event.set()
+
+        self.detector._interruptible_sleep = wait
+        self.detector._loop()
+        self.assertEqual(waits, [1.0] * 4 + [30.0] + [1.0] * 4 + [30.0])
+        camera.close.assert_called_once()
 
     def test_cycle_camera_wraps_through_enumerated_list(self) -> None:
         self.detector._camera_list = [(0, "Front"), (2, "Rear")]

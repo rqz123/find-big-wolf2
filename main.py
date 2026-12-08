@@ -75,7 +75,7 @@ def _select_camera(cfg: dict) -> dict:
 def main() -> None:
     cfg = load_config(_CONFIG_PATH)
 
-    log_level = cfg.get("logging", {}).get("level", "DEBUG")
+    log_level = cfg.get("logging", {}).get("level", "INFO")
     setup_logger(level_str=log_level, log_dir=_LOG_DIR)
     log = get_logger("smartcam.main")
     log.info("SmartCam Watcher starting ...")

@@ -135,10 +135,11 @@ class CameraCapture:
                 log.warning("Camera not open, cannot read frame")
                 return None
             ret, frame = self._cap.read()
-            if not ret or frame is None:
+            if not ret or frame is None or frame.size == 0:
                 self._consecutive_failures += 1
-                log.warning(f"Frame read failed (consecutive={self._consecutive_failures})")
-                if self._consecutive_failures >= self._MAX_FAILURES:
+                if self._consecutive_failures == 1:
+                    log.warning("Frame read failed")
+                if self._consecutive_failures == self._MAX_FAILURES:
                     self._notify_error()
                 return None
             self._consecutive_failures = 0
