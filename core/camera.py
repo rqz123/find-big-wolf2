@@ -99,15 +99,22 @@ class CameraCapture:
         Camera index (from config.yaml camera.device_index).
     on_error : Callable, optional
         Called after _MAX_FAILURES consecutive read failures.
+    frame_width, frame_height : int
+        Requested capture resolution; 0 keeps the driver default (often a
+        cropped 640x480).  The driver picks its nearest supported mode.
     """
 
     def __init__(
         self,
         device_index: int = 0,
         on_error: Optional[Callable[[], None]] = None,
+        frame_width: int = 0,
+        frame_height: int = 0,
     ) -> None:
         self.device_index = device_index
         self.on_error = on_error
+        self.frame_width = max(0, int(frame_width or 0))
+        self.frame_height = max(0, int(frame_height or 0))
         self._cap: Optional[cv2.VideoCapture] = None
         self._consecutive_failures = 0
         self._MAX_FAILURES = 5
@@ -125,8 +132,15 @@ class CameraCapture:
                 self._cap = None
                 self._notify_error()
                 return False
+            if self.frame_width and self.frame_height:
+                self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.frame_width)
+                self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.frame_height)
             self._consecutive_failures = 0
-            log.info("Camera opened successfully")
+            log.info(
+                "Camera opened successfully (%dx%d)",
+                int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+            )
             return True
 
     def read_frame(self) -> Optional[np.ndarray]:

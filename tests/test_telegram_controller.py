@@ -218,6 +218,40 @@ class TelegramCameraControllerTests(unittest.TestCase):
         self.assertIn("未识别到人", self.notifier.send_message.call_args.args[0])
 
     @patch("core.telegram_controller.cv2.imread")
+    def test_no_person_is_silent_and_released_when_notify_disabled(
+        self, imread: Mock
+    ) -> None:
+        self.controller._notify_no_person = False
+        frame = np.full((30, 40, 3), 80, np.uint8)
+        imread.return_value = frame
+        self.detector.recent_frames.return_value = [frame]
+        self.detector.capture_until.return_value = 0
+        self.person_detector.scan.return_value = PersonScan(
+            available=True, found=False, frames=[frame]
+        )
+
+        self.controller.send_motion_alert("alert.jpg", "movement")
+
+        self.notifier.send_message.assert_not_called()
+        self.notifier.send_alert.assert_not_called()
+        self.detector.release_alert.assert_called_once_with("movement")
+
+    @patch("core.telegram_controller.cv2.imread")
+    def test_no_person_text_keeps_backoff_by_default(self, imread: Mock) -> None:
+        frame = np.full((30, 40, 3), 80, np.uint8)
+        imread.return_value = frame
+        self.detector.recent_frames.return_value = [frame]
+        self.detector.capture_until.return_value = 0
+        self.person_detector.scan.return_value = PersonScan(
+            available=True, found=False, frames=[frame]
+        )
+
+        self.controller.send_motion_alert("alert.jpg", "movement")
+
+        self.notifier.send_message.assert_called_once()
+        self.detector.release_alert.assert_not_called()
+
+    @patch("core.telegram_controller.cv2.imread")
     def test_no_person_alert_is_cancelled_when_sensor_light_turns_off(
         self, imread: Mock
     ) -> None:

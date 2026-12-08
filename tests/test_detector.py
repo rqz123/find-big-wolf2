@@ -54,6 +54,86 @@ class MotionDetectorAlertTests(unittest.TestCase):
 
         self.assertEqual(self.on_alert.call_count, 2)
 
+    @patch("core.detector.cv2.imwrite", return_value=True)
+    def test_released_alert_restores_backoff_after_retry_gap(self, _imwrite: Mock) -> None:
+        with patch("core.detector.time.time", return_value=5000.0):
+            self.detector._trigger_alert(self.frame, "movement")
+        self.assertEqual(self.on_alert.call_count, 1)
+        self.assertEqual(self.detector._alert_state["movement"]["backoff_index"], 1)
+
+        with patch("core.detector.time.time", return_value=5015.0):
+            self.detector.release_alert("movement")
+            self.detector._trigger_alert(self.frame, "movement")  # inside retry gap
+        self.assertEqual(self.on_alert.call_count, 1)
+        self.assertEqual(self.detector._alert_state["movement"]["backoff_index"], 0)
+
+        with patch("core.detector.time.time", return_value=5026.0):
+            self.detector._trigger_alert(self.frame, "movement")
+        self.assertEqual(self.on_alert.call_count, 2)
+
+    @patch("core.detector.cv2.imwrite", return_value=True)
+    def test_unreleased_alert_keeps_backoff(self, _imwrite: Mock) -> None:
+        with patch("core.detector.time.time", return_value=5000.0):
+            self.detector._trigger_alert(self.frame, "movement")
+        with patch("core.detector.time.time", return_value=5100.0):
+            self.detector._trigger_alert(self.frame, "movement")
+        self.assertEqual(self.on_alert.call_count, 1)
+
+    def test_read_recovery_restores_active_status(self) -> None:
+        self.detector._camera = Mock()
+        self.detector._interruptible_sleep = Mock()
+        for _ in range(5):
+            self.detector._handle_read_failure()
+        self.assertTrue(self.detector._read_error)
+        self.detector._camera.close.assert_called_once()
+
+    def test_dark_frames_slow_poll_without_reopening(self) -> None:
+        for _ in range(3):
+            self.detector._track_darkness(False)
+        self.assertIsNone(self.detector._dark_since)
+        self.detector._track_darkness(False)
+        self.assertIsNotNone(self.detector._dark_since)
+        self.detector._track_darkness(True)
+        self.assertIsNone(self.detector._dark_since)
+
+    def test_dark_room_poll_interval_grows_to_cap(self) -> None:
+        self.detector._poll_interval = 0.5
+        self.detector._dark_poll_step_sec = 300.0
+        self.detector._dark_poll_max_sec = 4.0
+        with patch("core.detector.time.time", return_value=10000.0):
+            self.assertEqual(self.detector._current_poll_interval(), 0.5)
+            self.detector._dark_since = 10000.0 - 650.0  # two steps
+            self.assertEqual(self.detector._current_poll_interval(), 2.0)
+            self.detector._dark_since = 10000.0 - 7200.0
+            self.assertEqual(self.detector._current_poll_interval(), 4.0)
+
+    def test_light_after_dark_baseline_is_lighting(self) -> None:
+        black = np.zeros((80, 80, 3), dtype=np.uint8)
+        lit = np.full((80, 80, 3), 70, dtype=np.uint8)
+        self.detector._lighting_change_min_coverage = 0.6
+
+        self.detector._classify_change(black)
+        self.assertEqual(self.detector._classify_change(lit), ("lighting", True))
+
+    def test_partial_brightness_change_is_movement_with_coverage_check(self) -> None:
+        self.detector._lighting_change_min_coverage = 0.6
+        dark = np.full((80, 80, 3), 10, dtype=np.uint8)
+        near_person = dark.copy()
+        near_person[:, 30:50] = 200  # a quarter of the frame, mean delta ~47
+
+        self.detector._classify_change(dark)
+        self.assertEqual(
+            self.detector._classify_change(near_person), ("movement", True)
+        )
+
+    def test_whole_frame_brightening_is_lighting_with_coverage_check(self) -> None:
+        self.detector._lighting_change_min_coverage = 0.6
+        dark = np.full((80, 80, 3), 10, dtype=np.uint8)
+        bright = np.full((80, 80, 3), 80, dtype=np.uint8)
+
+        self.detector._classify_change(dark)
+        self.assertEqual(self.detector._classify_change(bright), ("lighting", True))
+
     def test_only_dark_to_bright_is_a_lighting_alert(self) -> None:
         dark = np.full((80, 80, 3), 10, dtype=np.uint8)
         bright = np.full((80, 80, 3), 80, dtype=np.uint8)

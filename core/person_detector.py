@@ -91,6 +91,11 @@ class PersonDetector:
             ],
         )
         self._regions = self._validate_regions(configured_regions)
+        # Where the camera faces a near wall, every real person is large; small
+        # boxes are decorations.  0 disables the filter.
+        self._min_box_height_ratio = max(
+            0.0, min(0.9, float(det_cfg.get("person_min_box_height_ratio", 0.0)))
+        )
         self._project = np.arange(self._REG_MAX + 1, dtype=np.float32)
         self._mean = np.array([103.53, 116.28, 123.675], dtype=np.float32).reshape(1, 1, 3)
         self._std = np.array([57.375, 57.12, 58.395], dtype=np.float32).reshape(1, 1, 3)
@@ -187,7 +192,10 @@ class PersonDetector:
 
     def _confirm_detections(self, frame: np.ndarray, candidates):
         confirmed = []
+        min_height = frame.shape[0] * self._min_box_height_ratio
         for box, confidence in candidates:
+            if box[3] - box[1] < min_height:
+                continue
             if (
                 confidence >= self._direct_confidence
                 or (

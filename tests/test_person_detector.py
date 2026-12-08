@@ -14,6 +14,7 @@ class PersonDetectorConfirmationTests(unittest.TestCase):
         self.detector._direct_confidence = 0.70
         self.detector._upright_confidence = 0.50
         self.detector._upright_max_aspect_ratio = 1.25
+        self.detector._min_box_height_ratio = 0.0
         self.detector._has_face_near = Mock(return_value=False)
         self.frame = np.zeros((20, 30, 3), dtype=np.uint8)
         self.box = (1, 2, 10, 18)
@@ -51,6 +52,17 @@ class PersonDetectorConfirmationTests(unittest.TestCase):
         )
 
         self.assertEqual(confirmed, [])
+
+    def test_small_box_is_rejected_when_minimum_height_is_set(self) -> None:
+        self.detector._min_box_height_ratio = 0.5
+        small_box = (1, 2, 6, 8)  # 6 px of a 20 px frame
+        self.detector._has_face_near.return_value = True
+
+        confirmed = self.detector._confirm_detections(
+            self.frame, [(small_box, 0.95), (self.box, 0.95)]
+        )
+
+        self.assertEqual(confirmed, [(self.box, 0.95)])
 
 
 if __name__ == "__main__":

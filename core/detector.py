@@ -29,6 +29,18 @@ _MODE_B_IDLE_TIMEOUT = 10.0   # seconds of no motion before reverting to Mode A
 _COMMAND_WARMUP_FRAMES = 4
 _COMMAND_REOPEN_WARMUP_FRAMES = 8
 _COMMAND_WARMUP_DELAY = 0.12
+# After (re)opening, some cameras return dark frames and then jump as
+# auto-exposure settles (~0.7 s on the DTEN HD Camera), which would read as
+# "lights on".  Hold the frame-diff baseline until the picture is stable.
+_CAMERA_SETTLE_SEC = 2.0
+# Black frames are a dark room, not a failure: reopening cannot tell the two
+# apart.  Dark frames stay the baseline so lights switching on are caught;
+# after this many in a row the poll interval starts to stretch.
+_DARK_FRAMES_FOR_DARK_ROOM = 4
+# Reads that fail outright (device unplugged, held by another app): after this
+# many in a row, wait before reopening instead of hammering the driver.
+_READ_FAILURE_LIMIT = 5
+_READ_FAILURE_RETRY_SEC = 30.0
 
 
 class MotionDetector:
@@ -73,12 +85,17 @@ class MotionDetector:
         self._camera = CameraCapture(
             device_index=cam_cfg.get("device_index", 0),
             on_error=self._handle_camera_error,
+            frame_width=cam_cfg.get("frame_width", 0),
+            frame_height=cam_cfg.get("frame_height", 0),
         )
         self._poll_interval: float = cam_cfg.get("poll_interval_sec", 30)
         self._fps_high: float = cam_cfg.get("fps_high", 15)
         self._pixel_threshold: int = det_cfg.get("pixel_threshold", 40)
         self._contour_min_area: int = det_cfg.get("contour_min_area", 1500)
         self._brightness_threshold: float = det_cfg.get("brightness_change_threshold", 25)
+        self._lighting_change_min_coverage = max(
+            0.0, min(1.0, float(det_cfg.get("lighting_change_min_coverage", 0.0)))
+        )
         self._lighting_state_regions = self._validate_normalized_regions(
             det_cfg.get("lighting_state_regions", [])
         )
@@ -105,6 +122,11 @@ class MotionDetector:
             "lighting": {"last_time": 0.0, "backoff_index": 0},
             "movement": {"last_time": 0.0, "backoff_index": 0},
         }
+        self._alert_state_lock = threading.Lock()
+        # Seconds before the next scan after an alert was released unsent.
+        self._no_person_retry_sec = max(
+            1.0, float(det_cfg.get("no_person_retry_sec", 10))
+        )
 
         self._evidence_fps = max(0.5, float(det_cfg.get("evidence_fps", 2)))
         self._evidence_buffer_sec = max(
@@ -124,7 +146,18 @@ class MotionDetector:
         self._recent_frames = deque(maxlen=evidence_capacity)
         self._recent_frames_lock = threading.Lock()
         self._last_evidence_frame_at = 0.0
+        self._dark_frames = 0
         self._failed_monitor_reads = 0
+        self._read_error = False
+        self._dark_since: Optional[float] = None   # set while the room is dark
+        # In a dark room the poll interval doubles every dark_poll_step_min
+        # minutes up to dark_poll_max_sec; any light restores the normal rate.
+        self._dark_poll_max_sec = max(
+            self._poll_interval, float(det_cfg.get("dark_poll_max_sec", 4.0))
+        )
+        self._dark_poll_step_sec = 60.0 * max(
+            0.5, float(det_cfg.get("dark_poll_step_min", 5))
+        )
 
         self._mode: str = "A"
         self._suspended: bool = False
@@ -134,6 +167,7 @@ class MotionDetector:
         self._running: bool = False
         self._thread: Optional[threading.Thread] = None
         self._prev_gray: Optional[np.ndarray] = None
+        self._settle_until: float = 0.0
         self._room_lit: Optional[bool] = None
         self._lighting_bright_ratio: float = 0.0
         self._last_alert_time: float = 0.0
@@ -166,6 +200,7 @@ class MotionDetector:
         if not self._camera.open():
             self._on_status_change("error")
             return
+        self._reset_baseline()
         self._running = True
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._loop, name="detector", daemon=True)
@@ -234,7 +269,7 @@ class MotionDetector:
         elif not should_suspend and self._suspended:
             self._suspended = False
             # Baselines from before the pause are stale; rebuild them quietly.
-            self._prev_gray = None
+            self._reset_baseline()
             self._room_lit = None
             self._on_status_change("active")
             self._suspend_event.set()
@@ -350,7 +385,7 @@ class MotionDetector:
             return
         try:
             self._camera.close()
-            self._prev_gray = None
+            self._reset_baseline()
             log.info("Camera released while detection is paused")
         finally:
             self._command_capture_lock.release()
@@ -370,7 +405,7 @@ class MotionDetector:
         log.warning("Camera returned no valid frames; reopening it")
         if not self._camera.reopen():
             return None
-        self._prev_gray = None
+        self._reset_baseline()
         return self._read_warmup_sequence(_COMMAND_REOPEN_WARMUP_FRAMES)
 
     def _read_warmup_sequence(self, count: int) -> Optional[np.ndarray]:
@@ -416,7 +451,7 @@ class MotionDetector:
             log.info(f"Switching camera {self._camera.device_index} -> {device_index}")
             self._camera.close()
             self._camera.device_index = device_index
-            self._prev_gray = None  # reset frame-diff baseline
+            self._reset_baseline()
             self._room_lit = None
             with self._recent_frames_lock:
                 self._recent_frames.clear()
@@ -488,26 +523,26 @@ class MotionDetector:
                 if not self._camera.open():
                     self._interruptible_sleep(5.0)
                     continue
-                self._prev_gray = None
+                self._reset_baseline()
 
             frame = self._camera.read_frame()
             if frame is None or frame.size == 0:
-                self._failed_monitor_reads += 1
-                if self._failed_monitor_reads >= 5:
-                    # Bound recovery attempts even if the device opens but
-                    # continues failing reads. Waiting is interruptible.
-                    self._interruptible_sleep(30.0)
-                    if self._stop_event.is_set():
-                        break
-                    self._camera.close()
-                    self._failed_monitor_reads = 0
-                else:
-                    self._interruptible_sleep(1.0)
+                self._handle_read_failure()
                 continue
             self._failed_monitor_reads = 0
-            # Keep dark frames as the baseline so lights turning on are detected.
+            if self._read_error:
+                self._read_error = False
+                log.info("Camera reads recovered")
+                self._on_status_change("active")
+            usable = self.is_frame_usable(frame)
+            self._track_darkness(usable)
 
-            self._record_recent_frame(frame)
+            if time.time() < self._settle_until:
+                self._interruptible_sleep(0.1)
+                continue
+
+            if usable:
+                self._record_recent_frame(frame)
 
             if self._preview_update:
                 try:
@@ -520,20 +555,69 @@ class MotionDetector:
             if has_change:
                 self._last_motion_time = time.time()
                 if self._mode == "A":
-                    log.info(f"{event_type} detected -> switch to Mode B (high-sensitivity)")
+                    log.debug(f"{event_type} detected -> switch to Mode B (high-sensitivity)")
                     self._mode = "B"
                 self._trigger_alert(frame, event_type)
 
             if self._mode == "B":
                 idle = time.time() - self._last_motion_time
                 if idle >= _MODE_B_IDLE_TIMEOUT:
-                    log.info(f"No motion for {idle:.1f}s -> switch back to Mode A")
+                    log.debug(f"No motion for {idle:.1f}s -> switch back to Mode A")
                     self._mode = "A"
 
             if self._preview_update is not None or self._mode == "B":
                 self._interruptible_sleep(1.0 / self._fps_high)
             else:
-                self._interruptible_sleep(self._poll_interval)
+                self._interruptible_sleep(self._current_poll_interval())
+
+    def _handle_read_failure(self) -> None:
+        """Back off after repeated failed reads, then let the loop reopen."""
+        self._failed_monitor_reads += 1
+        if self._failed_monitor_reads < _READ_FAILURE_LIMIT:
+            self._interruptible_sleep(1.0)
+            return
+        if not self._read_error:
+            self._read_error = True
+            log.warning(
+                "Camera reads failing; retrying every %.0fs", _READ_FAILURE_RETRY_SEC
+            )
+        # Bound recovery attempts even if the device opens but keeps failing.
+        self._interruptible_sleep(_READ_FAILURE_RETRY_SEC)
+        if self._stop_event.is_set():
+            return
+        self._camera.close()
+        self._failed_monitor_reads = 0
+
+    def _track_darkness(self, usable: bool) -> None:
+        """Note when the room goes dark or light; darkness slows the poll."""
+        if usable:
+            self._dark_frames = 0
+            if self._dark_since is not None:
+                log.info(
+                    "Room no longer dark after %.0f min; normal monitoring",
+                    (time.time() - self._dark_since) / 60,
+                )
+                self._dark_since = None
+            return
+        self._dark_frames += 1
+        if self._dark_since is None and self._dark_frames >= _DARK_FRAMES_FOR_DARK_ROOM:
+            self._dark_since = time.time()
+            log.info(
+                "Room is dark; watching for light, poll slowing to %.0fs",
+                self._dark_poll_max_sec,
+            )
+
+    def _current_poll_interval(self) -> float:
+        """Normal poll rate, doubling every step while the room stays dark."""
+        if self._dark_since is None:
+            return self._poll_interval
+        steps = int((time.time() - self._dark_since) // self._dark_poll_step_sec)
+        return min(self._dark_poll_max_sec, self._poll_interval * (2 ** min(steps, 16)))
+
+    def _reset_baseline(self) -> None:
+        """Drop the frame-diff baseline and wait for the camera to settle."""
+        self._prev_gray = None
+        self._settle_until = time.time() + _CAMERA_SETTLE_SEC
 
     def _interruptible_sleep(self, seconds: float) -> None:
         self._wakeup_event.wait(timeout=seconds)
@@ -642,7 +726,10 @@ class MotionDetector:
                     brightness_delta,
                 )
                 return None, False
-        elif abs(brightness_delta) > self._brightness_threshold:
+        elif (
+            abs(brightness_delta) > self._brightness_threshold
+            and self._is_global_change(prev_gray, gray)
+        ):
             if brightness_delta > 0:
                 log.debug(
                     f"Dark-to-bright change detected (brightness delta={brightness_delta:.1f})"
@@ -682,6 +769,29 @@ class MotionDetector:
                 return "movement", True
 
         return None, False
+
+    def _is_global_change(self, prev_gray: np.ndarray, gray: np.ndarray) -> bool:
+        """
+        Tell a lighting change from a large nearby object without light regions.
+
+        A lamp shifts nearly every pixel a little; a person close to the camera
+        shifts part of the frame a lot, which can move the mean just as far.
+        With lighting_change_min_coverage > 0, a brightness change counts as
+        lighting only when at least that fraction of pixels changed; otherwise
+        it falls through to movement detection.
+        """
+        if self._lighting_change_min_coverage <= 0:
+            return True
+        level = max(8.0, self._brightness_threshold * 0.5)
+        diff = cv2.absdiff(prev_gray, gray)
+        coverage = float(np.mean(diff > level))
+        if coverage < self._lighting_change_min_coverage:
+            log.debug(
+                "Brightness change covers %.0f%% of frame; treating as movement",
+                coverage * 100,
+            )
+            return False
+        return True
 
     def _detect_room_lit(self, gray: np.ndarray) -> Tuple[bool, float]:
         """Read configured ceiling-light regions, independent of window daylight."""
@@ -724,26 +834,9 @@ class MotionDetector:
         if self._suspended:
             # Frames still flow while the preview window is open; never alert then.
             return
-        now = time.time()
-        state = self._alert_state.setdefault(
-            event_type, {"last_time": 0.0, "backoff_index": 0}
-        )
-        elapsed = now - state["last_time"]
-
-        # Quiet reset: long gap since last alert means a new activity session
-        if state["backoff_index"] > 0 and elapsed > self._quiet_reset_sec:
-            log.info(f"Backoff reset — {elapsed:.0f}s since last alert (quiet period)")
-            state["backoff_index"] = 0
-
-        current_debounce = self._backoff_intervals[state["backoff_index"]]
-        if elapsed < current_debounce:
-            return
-
-        state["last_time"] = now
-        next_idx = min(state["backoff_index"] + 1, len(self._backoff_intervals) - 1)
-        next_interval = self._backoff_intervals[next_idx]
-        log.info(f"Next alert interval: {next_interval}s")
-        state["backoff_index"] = next_idx
+        with self._alert_state_lock:
+            if not self._claim_alert_slot(event_type):
+                return
 
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         img_path = os.path.join(self._log_dir, f"alert_{ts}.jpg")
@@ -754,6 +847,57 @@ class MotionDetector:
             self._on_alert(img_path, event_type, self._room_lit)
         except Exception as exc:
             log.exception(f"on_alert callback failed: {exc}")
+
+    def release_alert(self, event_type: str) -> None:
+        """
+        Undo the backoff step of an alert that ended without a notification.
+
+        The backoff exists to limit messages; a scan that sent nothing (e.g.
+        sunlight moving on a wall) must not hide a real person arriving soon
+        after.  The next scan may start after no_person_retry_sec.
+        """
+        with self._alert_state_lock:
+            state = self._alert_state.get(event_type)
+            if not state or "previous" not in state:
+                return
+            state["last_time"], state["backoff_index"] = state.pop("previous")
+            state["retry_after"] = time.time() + self._no_person_retry_sec
+            log.debug(
+                "Alert [%s] released without notification; next scan in %.0fs",
+                event_type,
+                self._no_person_retry_sec,
+            )
+
+    def _claim_alert_slot(self, event_type: str) -> bool:
+        """Apply retry gap and adaptive backoff; return True if the alert may fire."""
+        now = time.time()
+        state = self._alert_state.setdefault(
+            event_type, {"last_time": 0.0, "backoff_index": 0}
+        )
+        retry_after = state.get("retry_after", 0.0)
+        if now < retry_after:
+            log.debug("Alert retry gap — next scan in %.0fs", retry_after - now)
+            return False
+        elapsed = now - state["last_time"]
+
+        # Quiet reset: long gap since last alert means a new activity session
+        if state["backoff_index"] > 0 and elapsed > self._quiet_reset_sec:
+            log.info(f"Backoff reset — {elapsed:.0f}s since last alert (quiet period)")
+            state["backoff_index"] = 0
+
+        current_debounce = self._backoff_intervals[state["backoff_index"]]
+        if elapsed < current_debounce:
+            remaining = current_debounce - elapsed
+            log.debug(f"Alert debounced — next in {remaining:.0f}s (interval={current_debounce}s)")
+            return False
+
+        state["previous"] = (state["last_time"], state["backoff_index"])
+        state["last_time"] = now
+        next_idx = min(state["backoff_index"] + 1, len(self._backoff_intervals) - 1)
+        next_interval = self._backoff_intervals[next_idx]
+        log.debug(f"Next alert interval: {next_interval}s")
+        state["backoff_index"] = next_idx
+        return True
 
     def _handle_camera_error(self) -> None:
         self._on_status_change("error")

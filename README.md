@@ -94,6 +94,27 @@ Bot 只执行 `telegram_credentials.yaml` 中 `chat_id` 对应私人聊天发出
 
 仓库包含可公开的 `config.yaml`；当前摄像头索引为 `0`。在其他电脑上需要重新选择时，将 `camera.device_index` 改为 `-1`。`config.example.yaml` 是便于恢复默认值的模板。Telegram Token 和 Chat ID 不写入这两个文件。
 
+### 每台电脑的本地配置
+
+不同电脑的摄像头画面不同（有没有天花板灯、人离镜头多远），检测策略需要分别调整。在 `config.yaml` 旁建立 `config.local.yaml`（Git 忽略），其内容按键深度合并到 `config.yaml` 之上：字典逐键合并，列表等其他值整体替换。存在本地文件时，切换摄像头只把与 `config.yaml` 不同的值写回 `config.local.yaml`，共享的 `config.yaml` 保持不变。
+
+例如镜头近距离对着墙、画面里没有天花板灯的电脑：
+
+```yaml
+camera:
+  frame_width: 1280        # 默认 640x480 常是暗且裁切的画面
+  frame_height: 720
+detection:
+  lighting_state_regions: []          # 无灯区：回退到全画面亮度判定开灯
+  lighting_change_min_coverage: 0.6   # 只有大部分画面变化才算开灯，近处人物算移动
+  contour_min_area: 2400              # 800 是 640x480 下的值，按面积放大
+  person_detection_regions:
+  - [0.0, 0.0, 1.0, 1.0]
+  - [0.15, 0.0, 0.85, 1.0]
+  person_min_box_height_ratio: 0.2    # 低于画面高度 20% 的人物框视为装饰物
+  person_upright_max_aspect_ratio: 1.6
+```
+
 | 配置项 | 默认值 | 说明 |
 |---|---:|---|
 | `schedule.start` | `09:00` | 每日监控开始时间 |
@@ -102,9 +123,11 @@ Bot 只执行 `telegram_credentials.yaml` 中 `chat_id` 对应私人聊天发出
 | `camera.device_index` | `-1` | `-1` 表示首次启动时选择摄像头 |
 | `camera.poll_interval_sec` | `0.5` | 模式 A 的采样间隔（秒）；当前为 2 FPS，便于抓住经过人员 |
 | `camera.fps_high` | `15` | 模式 B 与调试预览的目标帧率 |
+| `camera.frame_width` / `frame_height` | `0` | 采集分辨率；`0` 使用驱动默认值，驱动会选最接近的支持模式 |
 | `detection.pixel_threshold` | `25` | 帧差二值化阈值；越低越敏感 |
 | `detection.contour_min_area` | `800` | 最小移动轮廓面积；越低越敏感 |
 | `detection.brightness_change_threshold` | `25` | 全画面平均亮度变化阈值 |
+| `detection.lighting_change_min_coverage` | `0.0` | 未配置灯区时，亮度变化需覆盖的最小画面比例才算开灯，否则按移动处理；`0` 关闭 |
 | `detection.lighting_state_regions` | 见配置文件 | 两块固定天花板感应灯区域，坐标为归一化 `x1,y1,x2,y2` |
 | `detection.lighting_state_pixel_threshold` | `220` | 灯区内判定为高亮像素的灰度门槛 |
 | `detection.lighting_state_min_bright_ratio` | `0.15` | 任一灯区达到此高亮像素比例即视为灯亮 |
@@ -131,15 +154,20 @@ Bot 只执行 `telegram_credentials.yaml` 中 `chat_id` 对应私人聊天发出
 | `detection.owner_pause_notify` | `false` | 为 `true` 时暂停前发送一条简短说明 |
 | `detection.person_detection_regions` | 见配置文件 | 全图及重点区域，坐标为归一化 `x1,y1,x2,y2` |
 | `detection.person_nms_threshold` | `0.3` | 重叠人物框合并阈值，避免同一人出现多个框 |
+| `detection.person_min_box_height_ratio` | `0.0` | 忽略高度低于画面此比例的人物框；镜头对着近墙时可排除小装饰物，`0` 关闭 |
 | `detection.backoff_intervals_sec` | `[300,900,1800,3600]` | 连续告警的递增抑制间隔 |
 | `detection.quiet_reset_sec` | `1800` | 安静后重置告警退避的秒数 |
+| `detection.no_person_retry_sec` | `10` | 未识别到人且未发送通知时，下一次检查前的等待秒数 |
+| `detection.dark_poll_max_sec` | `4.0` | 房间全黑时的最长采样间隔（秒） |
+| `detection.dark_poll_step_min` | `5` | 房间持续全黑时，每隔多少分钟把采样间隔加倍 |
 | `telegram.timeout_sec` | `20` | Telegram 读取超时 |
 | `telegram.retries` | `3` | 临时失败最大尝试次数 |
 | `telegram.command_poll_timeout_sec` | `20` | Bot 命令长轮询时长（秒） |
 | `telegram.clip_duration_sec` | `5` | 动态画面时长，限制为 1–10 秒 |
 | `telegram.clip_fps` | `2` | 动态画面帧率，限制为 0.5–5 FPS |
 | `telegram.clip_max_width` | `640` | 动态画面最大宽度，降低上传体积 |
-| `logging.level` | `INFO` | Python 日志级别 |
+| `telegram.notify_no_person` | `true` | 移动后未识别到人时是否发文字；`false` 时不发、不计入告警退避并删除触发截图，适合有阳光晃动的画面 |
+| `logging.level` | `INFO` | Python 日志级别；排查问题时可临时改为 `DEBUG` 查看每帧移动明细 |
 
 修改摄像头后，程序会把新的 `device_index` 保存到 `config.yaml`，因此 Git 工作区可能显示该文件发生变化。时间、检测阈值和 Telegram 网络参数在下次启动时生效。
 
@@ -154,9 +182,11 @@ Bot 只执行 `telegram_credentials.yaml` 中 `chat_id` 对应私人聊天发出
 7. 确认有人后，用 YuNet + SFace 将画面中的人脸与 `owner_faces/` 中的本人参考照片比对；未看到正脸时再观察最多 4 秒。识别为本人则不发送任何消息，并暂停自动检测 90 分钟（含开灯提醒）；到期自动恢复，本人仍在则再次静默暂停。侧脸、背影或识别模型不可用时按陌生人正常告警。`/auto` 可立即结束暂停。
 8. 若人物模型缺失或推理失败，系统采用安全优先策略发送 GIF，避免因识别故障漏掉真实人员。
 9. 光线和移动分别计算自适应告警间隔，因此开灯文字不会压制紧随其后的人物动态画面。
-10. 所有触发帧仍保存为 `logs/alert_YYYYMMDD_HHMMSS.jpg`；`alert_*.jpg` 和 `person_*.jpg` 超过 7 天后自动清除，黑帧不会进入检测和告警。
-11. 命令监听线程通过 `getUpdates` 长轮询接收手机命令，只接受配置的私人 `chat_id`。
-12. 网络超时、Telegram 限流或服务端错误会指数退避重试；配置或鉴权错误直接记录日志。
+10. 告警退避只对发出的通知计数：`notify_no_person: false` 时，未识别到人的检查不发消息，也不消耗退避额度，阳光或阴影触发的移动不会挡住随后真人的检查。
+11. 画面全黑时判定为房间黑暗：摄像头保持打开，不重开，以黑画面为基准等待开灯（开灯即发提醒）；采样间隔从 `poll_interval_sec` 起每 5 分钟加倍，最长 4 秒，一旦有光立即恢复。
+12. 所有触发帧仍保存为 `logs/alert_YYYYMMDD_HHMMSS.jpg`；`alert_*.jpg` 和 `person_*.jpg` 超过 7 天后自动清除，黑帧不会进入检测和告警。
+13. 命令监听线程通过 `getUpdates` 长轮询接收手机命令，只接受配置的私人 `chat_id`。
+14. 网络超时、Telegram 限流或服务端错误会指数退避重试；配置或鉴权错误直接记录日志。
 
 ## 系统托盘
 
@@ -180,7 +210,7 @@ Bot 只执行 `telegram_credentials.yaml` 中 `chat_id` 对应私人聊天发出
 
 - 没有托盘图标：查看任务栏隐藏图标区域，并检查 `logs/smartcam.log`。
 - 找不到摄像头：关闭占用摄像头的软件，确认 Windows 摄像头权限后重启。
-- 黑画面不会触发监控摄像头重开：关灯后继续按采样间隔检测，保留暗画面基准以检测开灯。连续读取失败才会恢复摄像头，监控恢复重试至少间隔 30 秒。按需拍照先预热，若始终为黑画面则返回暗室画面；可用托盘预览检查镜头遮挡和隐私设置。
+- 黑画面不会触发摄像头重开：关灯后摄像头保持打开，以暗画面为基准检测开灯；持续全黑时采样间隔逐步加长到 4 秒，有光立即恢复。连续读取失败 5 次后至少等待 30 秒再恢复摄像头，恢复后托盘自动转回正常。按需拍照先预热，若始终为黑画面则返回暗室画面；可用托盘预览检查镜头遮挡和隐私设置。
 - 正常监控保持摄像头打开，`poll_interval_sec` 是读取间隔，不是开关摄像头的间隔。时段外、手动暂停或主人暂停会停止检测，此时无法检测开灯。
 - Telegram 没有收到图片：先向机器人发送 `/start`，再运行测试通知。
 - 日志出现 `Unauthorized`：在 BotFather 重新生成 Token 并更新凭据文件。
@@ -219,6 +249,7 @@ find-big-wolf2/
 ├── doc/                        设置指南与产品需求文档
 ├── config.example.yaml         可提交的配置模板
 ├── config.yaml                 当前公开配置（Git 跟踪）
+├── config.local.yaml           本机覆盖配置（Git 忽略，可选）
 ├── telegram_credentials.yaml   私密凭据（Git 忽略）
 ├── requirements.txt
 ├── run.bat                     后台启动（托盘）
@@ -234,6 +265,6 @@ find-big-wolf2/
 - 仅针对 Windows 和 DirectShow 摄像头验证。
 - Telegram Bot 私聊属于 Telegram 云端聊天，不是端到端加密。
 - 告警图片会保留在本机 `logs/`；需要自行制定清理或归档策略。
-- 摄像头在运行中持续读取失败时会进入错误状态，当前需要排除占用后重启程序。
+- 摄像头在运行中连续读取失败 5 次会进入错误状态（托盘变红），每 30 秒自动重试打开，恢复后自动转回监控状态。
 - `getUpdates` 长轮询要求同一个 Bot 同时只能由这一份 SmartCam 程序接收更新。
 - 项目目前以源码和虚拟环境运行，尚未提供正式安装包或 Windows 服务。

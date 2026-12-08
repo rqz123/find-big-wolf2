@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -86,6 +87,9 @@ class TelegramCameraController:
         self._owner_pause_notify = bool(
             detection_cfg.get("owner_pause_notify", False)
         )
+        # False: a movement scan that finds nobody sends nothing and returns its
+        # backoff step, so moving sunlight cannot mask a person arriving later.
+        self._notify_no_person = bool(telegram_cfg.get("notify_no_person", True))
         # (alert image path, unannotated candidate frames) of the latest person alert.
         self._last_person_alert: Optional[Tuple[str, List[np.ndarray]]] = None
 
@@ -150,6 +154,7 @@ class TelegramCameraController:
                 "Movement notification cancelled: sensor light switched off "
                 "during tracking and no person was confirmed"
             )
+            self._detector.release_alert("movement")
             return
 
         if scan.found and self._owner_present(scan):
@@ -161,6 +166,16 @@ class TelegramCameraController:
                     f"SmartCam：识别到本人，自动检测暂停 {minutes:g} 分钟。\n"
                     f"{self._timestamp()}"
                 )
+            return
+
+        if scan.available and not scan.found and not self._notify_no_person:
+            log.debug("No person confirmed; nothing sent (notify_no_person off)")
+            self._detector.release_alert("movement")
+            # Nothing was reported, so the trigger snapshot is not evidence.
+            try:
+                os.remove(image_path)
+            except OSError:
+                pass
             return
 
         if scan.available and not scan.found:
@@ -311,7 +326,7 @@ class TelegramCameraController:
 
     def _track_for_person(self, initial_scan: PersonScan) -> PersonScan:
         """Inspect new frames as they arrive and stop at the first confirmed person."""
-        log.info(
+        log.debug(
             "No person in initial evidence; tracking for up to %s seconds at %s FPS",
             self._person_tracking_duration_sec,
             self._clip_fps,
