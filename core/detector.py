@@ -7,6 +7,7 @@ Mode B (high-sensitivity): triggered by motion, reads at fps_high;
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -71,8 +72,11 @@ class MotionDetector:
         on_alert: Callable[[str], None],
         on_camera_error: Callable,
         on_status_change: Callable[[str], None],
+        state_path: Optional[str] = None,
     ) -> None:
         self._cfg = cfg
+        # Small JSON file that keeps the manual /pause across restarts.
+        self._state_path: Optional[Path] = Path(state_path) if state_path else None
         self._camera_list = list(camera_list)   # stable copy, never re-enumerated
         self._on_alert = on_alert
         self._on_camera_error = on_camera_error
@@ -229,14 +233,41 @@ class MotionDetector:
 
     def user_pause(self) -> None:
         self._user_paused = True
+        self._save_user_pause()
         self._apply_pause_state("paused by user")
 
     def user_resume(self, active: bool = True) -> None:
         """Manual resume also cancels a pending owner pause."""
         self._user_paused = False
+        self._save_user_pause()
         self._owner_paused_until = 0.0
         self._schedule_active = active
         self._apply_pause_state("resumed by user")
+
+    def restore_user_pause(self) -> bool:
+        """Re-apply a manual pause saved before the last restart."""
+        if self._state_path is None or not self._state_path.exists():
+            return False
+        try:
+            state = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log.warning("Could not read pause state %s: %s", self._state_path, exc)
+            return False
+        if not state.get("user_paused"):
+            return False
+        self._user_paused = True
+        self._apply_pause_state("paused by user before restart")
+        return True
+
+    def _save_user_pause(self) -> None:
+        if self._state_path is None:
+            return
+        try:
+            self._state_path.write_text(
+                json.dumps({"user_paused": self._user_paused}), encoding="utf-8"
+            )
+        except OSError as exc:
+            log.warning("Could not save pause state %s: %s", self._state_path, exc)
 
     def owner_pause(self, seconds: float) -> None:
         """Pause detection while the recognized owner is present."""

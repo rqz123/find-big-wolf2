@@ -347,6 +347,38 @@ class MotionDetectorPauseTests(unittest.TestCase):
             on_status_change=Mock(),
         )
 
+    def _detector_with_state(self, state_path: str) -> MotionDetector:
+        return MotionDetector(
+            cfg={"camera": {"device_index": 0}, "detection": {}},
+            camera_list=[(0, "Test camera")],
+            on_alert=Mock(),
+            on_camera_error=Mock(),
+            on_status_change=Mock(),
+            state_path=state_path,
+        )
+
+    def test_user_pause_survives_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "runtime_state.json")
+            self._detector_with_state(state).user_pause()
+
+            restarted = self._detector_with_state(state)
+            self.assertTrue(restarted.restore_user_pause())
+            self.assertTrue(restarted.is_user_paused)
+            restarted.resume()  # scheduler entering work hours
+            self.assertTrue(restarted.is_suspended)
+
+            restarted.user_resume()
+            after_auto = self._detector_with_state(state)
+            self.assertFalse(after_auto.restore_user_pause())
+            self.assertFalse(after_auto.is_suspended)
+
+    def test_restore_without_state_file_does_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            detector = self._detector_with_state(os.path.join(tmp, "missing.json"))
+            self.assertFalse(detector.restore_user_pause())
+            self.assertFalse(detector.is_suspended)
+
     @patch("core.detector.time.time")
     def test_owner_pause_suspends_then_expires(self, now: Mock) -> None:
         now.return_value = 1000.0

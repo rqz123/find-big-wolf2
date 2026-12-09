@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
+from pathlib import Path
 
 _ROOT = os.path.dirname(os.path.abspath(__file__))
 if _ROOT not in sys.path:
@@ -130,6 +131,7 @@ def main() -> None:
         on_alert=on_alert,
         on_camera_error=on_camera_error,
         on_status_change=on_status_change,
+        state_path=str(Path(__file__).resolve().parent / "runtime_state.json"),
     )
     detector.set_camera_switched_callback(on_camera_switched)
 
@@ -148,6 +150,9 @@ def main() -> None:
     )
 
     tray.set_detector(detector)
+    if detector.restore_user_pause():
+        tray.set_monitoring_paused(True)
+        log.info("Manual pause restored from before restart (/auto to resume)")
     tray.set_notifier(notifier)
 
     # ── Start background threads ──────────────────────────────────────

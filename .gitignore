@@ -5,3 +5,4 @@ logs/
 telegram_credentials.yaml
 owner_faces/
 config.local.yaml
+runtime_state.json
